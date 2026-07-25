@@ -15,7 +15,7 @@ C port (parity-verified against the JAX original) and follows the same
 optimization ladder: C first, then CUDA, then a megakernel.
 
 <p align="center">
-  <img src="gameplay.gif" alt="Trained agent gameplay" width="300">
+  <img src="craftax_montage.gif" alt="Zoom-out from 9 to 524,288 parallel environments" width="720">
 </p>
 
 ## Results (classic)
