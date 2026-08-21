@@ -3768,7 +3768,8 @@ static inline float craftax_calculate_light_level_native(int32_t timestep) {
 
 static inline bool craftax_is_game_over_native(const CraftaxState* state) {
     return state->timestep >= CRAFTAX_DEFAULT_MAX_TIMESTEPS
-        || state->player_health <= 0.0f;
+        || state->player_health <= 0.0f
+        || state->boss_progress >= CRAFTAX_NUM_LEVELS - 1;
 }
 
 static inline void craftax_copy_achievements_to_env(
@@ -6860,12 +6861,14 @@ static inline void craftax_update_mobs_move_melee(
 ) {
     int32_t level = state->player_level;
     bool old_mask = state->melee_mobs.mask[level][index];
-    // Dead slot early-out: no observable effect on obs/reward/terminal.
-    // Skip body and RNG draws for speed. Breaks per-seed replay against
-    // JAX; define CRAFTAX_JAX_PARITY at build time to restore the
-    // branchless slow path (same pattern in every move_* below).
+    // JAX decrements attack_cooldown even while a melee slot is empty, and
+    // spawning into that slot does not reset it. Preserve that observable
+    // state while retaining the dead-slot early-out and skipped RNG draws.
 #ifndef CRAFTAX_JAX_PARITY
-    if (!old_mask) return;
+    if (!old_mask) {
+        state->melee_mobs.attack_cooldown[level][index] -= 1;
+        return;
+    }
 #endif
     int32_t old_row = state->melee_mobs.position[level][index][0];
     int32_t old_col = state->melee_mobs.position[level][index][1];
@@ -7059,7 +7062,11 @@ static inline void craftax_update_mobs_move_ranged(
     int32_t level = state->player_level;
     bool old_mask = state->ranged_mobs.mask[level][index];
 #ifndef CRAFTAX_JAX_PARITY
-    if (!old_mask) return;
+    if (!old_mask) {
+        // As above, ranged slots inherit their cooldown when reused.
+        state->ranged_mobs.attack_cooldown[level][index] -= 1;
+        return;
+    }
 #endif
     int32_t old_row = state->ranged_mobs.position[level][index][0];
     int32_t old_col = state->ranged_mobs.position[level][index][1];
