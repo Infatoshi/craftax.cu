@@ -1,5 +1,27 @@
 # craftax.cu
 
+The full CUDA CLI supports optional `--jax` compatibility with Craftax 1.6.1 /
+JAX 0.6.2 CPU. The original fast engine remains the default:
+
+```bash
+make full-jax
+./craftax_full_cuda bench --envs 65536 --iters 2048 --jax
+./craftax_full_cuda train --envs 8192 --horizon 128 --iters 200 --jax
+```
+
+`--jax` also applies to hash, rollout, and replay modes. `make full` needs no
+JAX dependencies; `make full-jax` additionally builds the optional companion
+and generates its reference assets. See [SPEC.md](SPEC.md) for the compatibility
+boundary, compact build, checkpoint format, and verification commands. The
+historical performance numbers and C/CUDA hash comparisons below describe the
+default engine.
+
+On the RTX 3090, the paired 65,536-environment split-kernel sweep measured
+**41.51M steps/s default versus 31.75M with `--jax`**, a 23.5% median paired
+throughput loss. Training and replay smoke tests pass in both modes. See
+[the 3090 measurements](benchmarks/jax_rng_3090.json) and [SPEC.md](SPEC.md)
+for conditions and the bounded JAX comparison coverage.
+
 CUDA and C (AVX-512) implementations of [Craftax](https://github.com/MichaelTMatthews/Craftax) (Matthews et al. 2024) for high-throughput RL, as a grid of {classic, full} x {C, CUDA}:
 
 | | C (CPU) | CUDA |

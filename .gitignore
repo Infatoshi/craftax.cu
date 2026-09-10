@@ -2,4 +2,9 @@ craftax_classic
 craftax_full
 craftax_full_cuda
 craftax_full_cuda_compact
+craftax_full_cuda_jax
+craftax_full_cuda_compact_jax
+jax/generated/
+gradient_table.bin
+jax_engine_trace
 *.o
