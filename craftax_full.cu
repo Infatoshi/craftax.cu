@@ -1,22 +1,13 @@
-// craftax_full.cu -- CUDA port of the full Craftax game (milestone 1:
-// correctness only; one thread per env, naive AoS CraftaxState in global
-// memory).
+#include "jax/generated/reference_constants.cuh"
+#define CRAFTAX_JAX_PARITY 1
+// craftax_full.cu -- CUDA port of full Craftax.
+// Game RNG, float32 state and gameplay target the directly called public API
+// of Craftax 1.6.1 / JAX 0.6.2 CPU with default parameters. See JAX_PARITY.md
+// for the reference boundary, generated constants, validation and limitations.
+// The packed policy observations below retain the upstream 843-value format.
 //
-// GENERATED mechanically from craftax_full.c by scratchpad gen_cu.py:
-//   - game logic kept token-identical except `static ` -> `static __device__ `
-//     at line starts, `#pragma omp` lines dropped, and the targeted edits
-//     marked "[cuda port]" below (host-alloc conveniences, light-level table,
-//     pool-free reset-on-done).
-//   - the pthread world pool and the OpenMP CLI harness are replaced by a
-//     CUDA host harness at the bottom of this file (hash / cmp / stats /
-//     bench modes; hash mode computes the same FNV-1a trajectory hash over
-//     (obs, rewards, dones) as ./craftax_full hash).
-//
-// Build:  make craftax_full_cuda   (nvcc -O3 -arch=native --expt-relaxed-constexpr)
-// Usage:  ./craftax_full_cuda hash  --envs N --steps M [--seed S]
-//         ./craftax_full_cuda cmp   --dump FILE
-//         ./craftax_full_cuda stats --envs N --steps M [--seed S]
-//         ./craftax_full_cuda bench --envs N --iters M [--seed S]
+// Build: make craftax_full_cuda (requires -fmad=false; no --use_fast_math).
+// Usage: ./craftax_full_cuda bench --envs N --iters M [--seed S]
 
 #include <cstdio>
 #include <cstdlib>
@@ -44,11 +35,9 @@ static __device__ inline int32_t craftax_cu_ctzll(unsigned long long x) {
 // ============================================================
 // craftax_full.c -- standalone single-file C port of the full Craftax game.
 //
-// Amalgamated mechanically (gen_amalgam.py) from PufferLib's parity-verified
-// C implementation (ocean/craftax/*.h), which matches the JAX original with
-// zero trajectory divergences. Game logic is byte-identical to the source
-// headers; only the raylib renderer is #if 0-gated and a standalone
-// bench/hash harness is appended at the bottom.
+// Originally amalgamated from PufferLib's C implementation
+// (ocean/craftax/*.h). This CUDA branch additionally corrects RNG consumption
+// and numerical semantics against the pinned JAX reference (JAX_PARITY.md).
 //
 // Build:  make full   (gcc -O3 -march=native -ffast-math -fopenmp ...)
 // Usage:  ./craftax_full bench --envs N --iters M [--threads T] [--seed S]
@@ -60,131 +49,16 @@ static __device__ inline int32_t craftax_cu_ctzll(unsigned long long x) {
 // ===== threefry.h =====
 // ============================================================
 // Fast RNG helpers for Craftax.
-// Replaces JAX Threefry with SplitMix64-based hashing for ~20-50x speedup.
-// NOT cryptographically secure and NOT JAX-compatible.
-
-
+// JAX partitionable Threefry2x32 and distribution semantics.
+// Random action selection and policy initialization use independent streams.
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 
-typedef struct CraftaxThreefryKey {
-    uint32_t word[2];
-} CraftaxThreefryKey;
-
-static __device__ inline uint64_t craftax_key_to_u64(CraftaxThreefryKey key) {
-    return ((uint64_t)key.word[1] << 32) | key.word[0];
-}
-
-static __device__ inline CraftaxThreefryKey craftax_u64_to_key(uint64_t x) {
-    CraftaxThreefryKey key = {{(uint32_t)x, (uint32_t)(x >> 32)}};
-    return key;
-}
-
-static __device__ inline uint32_t craftax_rotl32(uint32_t x, uint32_t k) {
-    return (uint32_t)((x << k) | (x >> (32u - k)));
-}
-
-static __device__ inline CraftaxThreefryKey craftax_prng_key(uint32_t seed) {
-    CraftaxThreefryKey key = {{seed, seed ^ 0x9E3779B9u}};
-    return key;
-}
-
-// MurmurHash3 64-bit finalizer — fast and good mixing
-static __device__ inline uint64_t craftax_mix64(uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= 0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
-}
-
-// Core hash: mixes key state with counter, returns 64 bits of pseudo-randomness
-static __device__ inline uint64_t craftax_fast_hash64(CraftaxThreefryKey key, uint64_t counter) {
-    uint64_t x = craftax_key_to_u64(key);
-    x ^= counter;
-    return craftax_mix64(x);
-}
-
-static __device__ inline void craftax_threefry2x32(
-    CraftaxThreefryKey key,
-    uint32_t count0,
-    uint32_t count1,
-    uint32_t out[2]
-) {
-    uint64_t h = craftax_fast_hash64(key, ((uint64_t)count1 << 32) | count0);
-    out[0] = (uint32_t)h;
-    out[1] = (uint32_t)(h >> 32);
-}
-
-static __device__ inline CraftaxThreefryKey craftax_threefry_counter_key(
-    CraftaxThreefryKey key,
-    uint32_t count0,
-    uint32_t count1
-) {
-    return craftax_u64_to_key(craftax_fast_hash64(key, ((uint64_t)count1 << 32) | count0));
-}
-
-// Fast split: sequential PCG-style advancement
-static __device__ inline void craftax_threefry_split(
-    CraftaxThreefryKey key,
-    CraftaxThreefryKey* left,
-    CraftaxThreefryKey* right
-) {
-    uint64_t state = craftax_key_to_u64(key);
-    uint64_t s1 = state * 6364136223846793005ULL + 1;
-    uint64_t s2 = s1 * 6364136223846793005ULL + 1;
-    *left = craftax_u64_to_key(s1);
-    *right = craftax_u64_to_key(s2);
-}
-
-static __device__ inline void craftax_threefry_split_n(
-    CraftaxThreefryKey key,
-    CraftaxThreefryKey* out,
-    size_t count
-) {
-    uint64_t state = craftax_key_to_u64(key);
-    for (size_t i = 0; i < count; i++) {
-        state = state * 6364136223846793005ULL + 1;
-        out[i] = craftax_u64_to_key(state);
-    }
-}
-
-static __device__ inline CraftaxThreefryKey craftax_threefry_fold_in(
-    CraftaxThreefryKey key,
-    uint32_t data
-) {
-    return craftax_threefry_counter_key(key, 0u, data);
-}
-
-static __device__ inline uint32_t craftax_threefry_uniform_u32_at(
-    CraftaxThreefryKey key,
-    uint64_t index
-) {
-    uint64_t h = craftax_fast_hash64(key, index);
-    return (uint32_t)h ^ (uint32_t)(h >> 32);
-}
-
-static __device__ inline uint32_t craftax_threefry_uniform_u32(CraftaxThreefryKey key) {
-    return craftax_threefry_uniform_u32_at(key, 0u);
-}
-
-static __device__ inline float craftax_threefry_uniform_f32_at(
-    CraftaxThreefryKey key,
-    uint64_t index
-) {
-    uint32_t bits = craftax_threefry_uniform_u32_at(key, index);
-    uint32_t float_bits = (bits >> 9u) | 0x3F800000u;
-    float value;
-    memcpy(&value, &float_bits, sizeof(value));
-    return value - 1.0f;
-}
-
-static __device__ inline float craftax_threefry_uniform_f32(CraftaxThreefryKey key) {
-    return craftax_threefry_uniform_f32_at(key, 0u);
-}
-
+#include "jax/threefry.cuh"
+#include "jax/sampling.cuh"
+#include "jax/cdf_warp.cuh"
+#include "jax/noise_math.cuh"
 // ============================================================
 // ===== noise.h =====
 // ============================================================
@@ -233,15 +107,11 @@ static __device__ inline void craftax_noise_gradient(
     float* gx,
     float* gy
 ) {
-    float angle = craftax_noise_gradient_angle(
-        angle_key,
-        res_cols,
-        row,
-        col,
-        override_angles
-    );
-    *gx = cosf(angle);
-    *gy = sinf(angle);
+
+    uint64_t i=(uint64_t)row*(res_cols+1)+col;
+    if(override_angles!=NULL){__trap();}
+    float2 g=official_gradient_unit(craftax_threefry_uniform_f32_at(angle_key,i));
+    *gx=g.x;*gy=g.y;
 }
 
 #ifndef CRAFTAX_NOISE_MAX_GRAD
@@ -251,7 +121,7 @@ static __device__ inline void craftax_noise_gradient(
 #define CRAFTAX_NOISE_MAX_GRAD 176
 #endif
 
-static __device__ inline void craftax_generate_perlin_noise_2d_scalar(
+static __device__ inline void official_generate_perlin_inner_scalar(
     CraftaxThreefryKey rng,
     int rows,
     int cols,
@@ -279,10 +149,9 @@ static __device__ inline void craftax_generate_perlin_noise_2d_scalar(
     if (table_ok) {
         for (int r = 0; r < grad_h; r++) {
             for (int c = 0; c < grad_w; c++) {
-                float angle = craftax_noise_gradient_angle(
-                    angle_key, res_cols, r, c, override_angles);
-                grad_x[r * grad_w + c] = cosf(angle);
-                grad_y[r * grad_w + c] = sinf(angle);
+
+                craftax_noise_gradient(angle_key,res_cols,r,c,override_angles,
+                    &grad_x[r*grad_w+c],&grad_y[r*grad_w+c]);
             }
         }
     }
@@ -327,24 +196,13 @@ static __device__ inline void craftax_generate_perlin_noise_2d_scalar(
                     override_angles, &g11x, &g11y);
             }
 
-            float n00 = local_row * g00x;
-            n00 += local_col * g00y;
-            float n10 = (local_row - 1.0f) * g10x;
-            n10 += local_col * g10y;
-            float n01 = local_row * g01x;
-            n01 += (local_col - 1.0f) * g01y;
-            float n11 = (local_row - 1.0f) * g11x;
-            n11 += (local_col - 1.0f) * g11y;
-
-            float n0 = n00 * (1.0f - interp_row) + interp_row * n10;
-            float n1 = n01 * (1.0f - interp_row) + interp_row * n11;
-            out[(size_t)row * (size_t)cols + (size_t)col] =
-                CRAFTAX_NOISE_SQRT2 * ((1.0f - interp_col) * n0 + interp_col * n1);
+            out[(size_t)row*cols+col]=official_noise_inner(local_row,local_col,
+                g00x,g00y,g10x,g10y,g01x,g01y,g11x,g11y);
         }
     }
 }
 
-static __device__ inline void craftax_generate_perlin_noise_2d(
+static __device__ inline void official_generate_perlin_inner(
     CraftaxThreefryKey rng,
     int rows,
     int cols,
@@ -353,7 +211,7 @@ static __device__ inline void craftax_generate_perlin_noise_2d(
     const float* override_angles,
     float* out
 ) {
-    craftax_generate_perlin_noise_2d_scalar(
+    official_generate_perlin_inner_scalar(
         rng, rows, cols, res_rows, res_cols, override_angles, out);
 }
 
@@ -369,52 +227,15 @@ static __device__ inline void craftax_generate_fractal_noise_2d(
     const float* override_angles,
     float* out
 ) {
-    size_t size = (size_t)rows * (size_t)cols;
-    // [cuda port] every worldgen call site uses octaves == 1, so the perlin
-    // field is generated straight into `out` instead of staging it in a 9KB
-    // per-thread buffer. The accumulation ops (out = 0.0f, out += 1.0f * v)
-    // are kept verbatim so the result stays bit-identical (incl. -0 -> +0).
-    if (octaves != 1) { __trap(); }
-    (void)persistence;
-    (void)lacunarity;
 
-    CraftaxThreefryKey next_rng;
-    CraftaxThreefryKey noise_key;
-    craftax_threefry_split(rng, &next_rng, &noise_key);
-    rng = next_rng;
+    if(octaves!=1||override_angles!=NULL){__trap();}
+    CraftaxThreefryKey unused,key;craftax_threefry_split(rng,&unused,&key);
+    official_generate_perlin_inner_scalar(key,rows,cols,res_rows,res_cols,NULL,out);
+    float low=INFINITY,high=-INFINITY;
+    for(int i=0;i<rows*cols;++i){float value=CRAFTAX_NOISE_SQRT2*out[i];low=fminf(low,value);high=fmaxf(high,value);}
+    float span=high-low;
+    for(int i=0;i<rows*cols;++i)out[i]=fmaf(CRAFTAX_NOISE_SQRT2,out[i],-low)/span;
 
-    craftax_generate_perlin_noise_2d(
-        noise_key,
-        rows,
-        cols,
-        res_rows,
-        res_cols,
-        override_angles,
-        out
-    );
-
-    float amplitude = 1.0f;
-    for (size_t i = 0; i < size; i++) {
-        float perlin_value = out[i];
-        out[i] = 0.0f;
-        out[i] += amplitude * perlin_value;
-    }
-
-    float min_value = out[0];
-    float max_value = out[0];
-    for (size_t i = 1; i < size; i++) {
-        if (out[i] < min_value) {
-            min_value = out[i];
-        }
-        if (out[i] > max_value) {
-            max_value = out[i];
-        }
-    }
-
-    float scale = max_value - min_value;
-    for (size_t i = 0; i < size; i++) {
-        out[i] = (out[i] - min_value) / scale;
-    }
 }
 
 // ============================================================
@@ -725,7 +546,7 @@ __constant__ int g_cf_n = 0;
 typedef struct CraftaxOverworldFloor {
     uint8_t map[CRAFTAX_OVERWORLD_SIZE][CRAFTAX_OVERWORLD_SIZE];
     uint8_t item_map[CRAFTAX_OVERWORLD_SIZE][CRAFTAX_OVERWORLD_SIZE];
-    uint8_t light_map[CRAFTAX_OVERWORLD_SIZE][CRAFTAX_OVERWORLD_SIZE];
+    float light_map[CRAFTAX_OVERWORLD_SIZE][CRAFTAX_OVERWORLD_SIZE];
     int32_t ladder_down[2];
     int32_t ladder_up[2];
 } CraftaxOverworldFloor;
@@ -786,7 +607,7 @@ typedef struct CraftaxWorldState {
     // === Cold data (large maps) ===
     uint8_t map[CRAFTAX_WG_NUM_LEVELS][CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE];
     uint8_t item_map[CRAFTAX_WG_NUM_LEVELS][CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE];
-    uint8_t light_map[CRAFTAX_WG_NUM_LEVELS][CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE];
+    float light_map[CRAFTAX_WG_NUM_LEVELS][CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE];
 
     int32_t down_ladders[CRAFTAX_WG_NUM_LEVELS][2];
     int32_t up_ladders[CRAFTAX_WG_NUM_LEVELS][2];
@@ -1134,15 +955,7 @@ static __device__ inline uint32_t craftax_randint_u32_at(
     uint32_t minval,
     uint32_t maxval
 ) {
-    uint32_t span = maxval > minval ? maxval - minval : 1u;
-    // Fast path for power-of-2 spans: just mask
-    if ((span & (span - 1)) == 0) {
-        uint32_t bits = craftax_threefry_uniform_u32_at(key, index);
-        return minval + (bits & (span - 1));
-    }
-    // General path: use top-32 of hash, scale to span
-    uint64_t h = craftax_fast_hash64(key, index);
-    return minval + (uint32_t)(((h >> 32) * (uint64_t)span) >> 32);
+    return official_randint_u32_at(key,index,minval,maxval);
 }
 
 static __device__ inline int32_t craftax_randint_i32_at(
@@ -1151,12 +964,7 @@ static __device__ inline int32_t craftax_randint_i32_at(
     int32_t minval,
     int32_t maxval
 ) {
-    return (int32_t)craftax_randint_u32_at(
-        key,
-        index,
-        (uint32_t)minval,
-        (uint32_t)maxval
-    );
+    return official_randint_i32_at(key,index,minval,maxval);
 }
 
 static __device__ inline int craftax_choice_bool_flat(
@@ -1190,15 +998,12 @@ static __device__ inline int craftax_choice_bool_flat(
 }
 
 static __device__ inline float craftax_torch_light_value(int row, int col, float default_light) {
-    float dr = (float)(row - 4);
-    float dc = (float)(col - 4);
-    float distance = sqrtf(dr * dr + dc * dc);
-    float torch = craftax_wg_clampf(1.0f - distance * (1.0f / 5.0f), 0.0f, 1.0f);
-    return torch * (1.0f - default_light) + default_light;
+    float torch=__uint_as_float(official_torch_bits[row*9+col]);
+    return fmaf(torch,1.f-default_light,default_light);
 }
 
 static __device__ inline void craftax_apply_ladder_light(
-    uint8_t light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
+    float light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     const int32_t ladder_up[2],
     float default_light
 ) {
@@ -1215,13 +1020,13 @@ static __device__ inline void craftax_apply_ladder_light(
     for (int row = 0; row < 9; row++) {
         for (int col = 0; col < 9; col++) {
             light_map[start_row + row][start_col + col] =
-                (uint8_t)(craftax_torch_light_value(row, col, default_light) * 255.0f);
+                craftax_torch_light_value(row, col, default_light);
         }
     }
 }
 
 static __device__ inline void craftax_add_lava_light(
-    uint8_t light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
+    float light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     const bool lava_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     bool lava_emits_light
 ) {
@@ -1251,8 +1056,8 @@ static __device__ inline void craftax_add_lava_light(
                     add += lava_map[src_row][src_col] ? kernel[kr][kc] : 0.0f;
                 }
             }
-            float new_light = craftax_wg_clampf(light_map[row][col] * (1.0f / 255.0f) + add, 0.0f, 1.0f);
-            light_map[row][col] = (uint8_t)(new_light * 255.0f);
+            float new_light = craftax_wg_clampf(light_map[row][col] + add, 0.0f, 1.0f);
+            light_map[row][col] = new_light;
         }
     }
 }
@@ -1341,7 +1146,7 @@ static __device__ inline void craftax_smoothworld_classify_scalar(
     const float* tree_noise,
     uint8_t map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     uint8_t item_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
-    uint8_t light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE]
+    float light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE]
 ) {
     const int size = CRAFTAX_WG_MAP_SIZE;
     const int player_row = CRAFTAX_WG_MAP_SIZE / 2;
@@ -1352,12 +1157,12 @@ static __device__ inline void craftax_smoothworld_classify_scalar(
             int dc = col > player_col ? col - player_col : player_col - col;
             float distance = sqrtf((float)(dr * dr + dc * dc));
             float proximity_water = craftax_wg_clampf(
-                distance / config->player_proximity_map_water_strength,
+                distance * (1.0f / config->player_proximity_map_water_strength),
                 0.0f,
                 config->player_proximity_map_water_max
             );
             float proximity_mountain = craftax_wg_clampf(
-                distance / config->player_proximity_map_mountain_strength,
+                distance * (1.0f / config->player_proximity_map_mountain_strength),
                 0.0f,
                 config->player_proximity_map_mountain_max
             );
@@ -1402,7 +1207,7 @@ static __device__ inline void craftax_smoothworld_classify_scalar(
 
             map[row][col] = (uint8_t)block;
             item_map[row][col] = CRAFTAX_WG_ITEM_NONE;
-            light_map[row][col] = (uint8_t)(config->default_light * 255.0f);
+            light_map[row][col] = config->default_light;
         }
     }
 }
@@ -1450,7 +1255,7 @@ static __device__ inline void craftax_generate_smoothworld_config(
     int config_idx,
     uint8_t map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     uint8_t item_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
-    uint8_t light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
+    float light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     int32_t ladder_down[2],
     int32_t ladder_up[2]
 ) {
@@ -1509,7 +1314,7 @@ static __device__ inline void craftax_generate_smoothworld_config(
             valid_diamond[craftax_wg_index(row, col)] = map[row][col] == CRAFTAX_WG_BLOCK_STONE;
         }
     }
-    int diamond_index = craftax_choice_bool_flat(subkey, valid_diamond, (int)cells);
+    int diamond_index = official_choice_mask(subkey, valid_diamond, (int)cells, true);
     map[diamond_index / size][diamond_index % size] = (uint8_t)CRAFTAX_WG_BLOCK_STONE;
 
     map[player_row][player_col] = (uint8_t)config->player_spawn;
@@ -1547,7 +1352,7 @@ static __device__ inline void craftax_generate_dungeon_config(
     int config_idx,
     uint8_t map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     uint8_t item_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
-    uint8_t light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
+    float light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     int32_t ladder_down[2],
     int32_t ladder_up[2]
 ) {
@@ -1730,7 +1535,7 @@ static __device__ inline void craftax_generate_dungeon_config(
             } else {
                 map[row][col] = path_map;
             }
-            light_map[row][col] = 255;
+            light_map[row][col] = 1.f;
         }
     }
 
@@ -1743,7 +1548,7 @@ static __device__ inline void craftax_generate_dungeon_config(
 
     CraftaxThreefryKey ladder_down_key;
     craftax_threefry_split(rng, &rng, &ladder_down_key);
-    int ladder_down_index = craftax_choice_bool_flat(ladder_down_key, valid_ladder, CRAFTAX_WG_MAP_CELLS);
+    int ladder_down_index = official_choice_mask(ladder_down_key, valid_ladder, CRAFTAX_WG_MAP_CELLS, true);
     ladder_down[0] = ladder_down_index / CRAFTAX_WG_MAP_SIZE;
     ladder_down[1] = ladder_down_index % CRAFTAX_WG_MAP_SIZE;
     item_map[ladder_down[0]][ladder_down[1]] = CRAFTAX_WG_ITEM_LADDER_DOWN;
@@ -1761,7 +1566,7 @@ static __device__ inline void craftax_generate_dungeon_floor(
     int floor_idx,
     uint8_t map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     uint8_t item_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
-    uint8_t light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
+    float light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     int32_t ladder_down[2],
     int32_t ladder_up[2]
 ) {
@@ -1769,7 +1574,7 @@ static __device__ inline void craftax_generate_dungeon_floor(
     if (config_idx < 0) {
         memset(map, 0, CRAFTAX_WG_MAP_CELLS * sizeof(uint8_t));
         memset(item_map, 0, CRAFTAX_WG_MAP_CELLS * sizeof(uint8_t));
-        memset(light_map, 0, CRAFTAX_WG_MAP_CELLS * sizeof(uint8_t));
+        memset(light_map, 0, CRAFTAX_WG_MAP_CELLS * sizeof(float));
         ladder_down[0] = 0;
         ladder_down[1] = 0;
         ladder_up[0] = 0;
@@ -1820,8 +1625,7 @@ static __device__ inline void craftax_permutation_6(CraftaxThreefryKey key, int3
 __device__ float g_craftax_light_table[CRAFTAX_DEFAULT_MAX_TIMESTEPS_TABLE];
 
 static __device__ inline float craftax_calculate_initial_light_level(void) {
-    // reference: 1.0f - powf(fabsf(cosf(pi * 0.3f)), 3.0f) == table[0]
-    return g_craftax_light_table[0];
+    return __uint_as_float(OFFICIAL_INITIAL_LIGHT_BITS);
 }
 
 static __device__ inline void craftax_init_empty_mobs3(void* mobs, int mc) {
@@ -2046,7 +1850,7 @@ static __device__ inline void craftax_encode_mobs3_observation(
             && world_row < CRAFTAX_WG_MAP_SIZE
             && world_col >= 0
             && world_col < CRAFTAX_WG_MAP_SIZE;
-        bool visible = in_bounds && state->light_map[level][world_row][world_col] > 12;
+        bool visible = in_bounds && state->light_map[level][world_row][world_col] > 0.05f;
         int obs_base = (scatter_row * CRAFTAX_WG_OBS_COLS + scatter_col) * channels;
         int channel = mob_channels_offset
             + mob_class_index * CRAFTAX_WG_NUM_MOB_TYPES
@@ -2100,7 +1904,7 @@ static __device__ inline void craftax_encode_mobs2_observation(
             && world_row < CRAFTAX_WG_MAP_SIZE
             && world_col >= 0
             && world_col < CRAFTAX_WG_MAP_SIZE;
-        bool visible = in_bounds && state->light_map[level][world_row][world_col] > 12;
+        bool visible = in_bounds && state->light_map[level][world_row][world_col] > 0.05f;
         int obs_base = (scatter_row * CRAFTAX_WG_OBS_COLS + scatter_col) * channels;
         int channel = mob_channels_offset
             + mob_class_index * CRAFTAX_WG_NUM_MOB_TYPES
@@ -2160,7 +1964,7 @@ static __device__ inline void craftax_encode_mobs3_binary(
         int world_col = MOB_POS(mc, level, i, 1, mobs);
         if (world_row < 0 || world_row >= CRAFTAX_WG_MAP_SIZE
             || world_col < 0 || world_col >= CRAFTAX_WG_MAP_SIZE
-            || state->light_map[level][world_row][world_col] <= 12) {
+            || state->light_map[level][world_row][world_col] <= 0.05f) {
             continue;
         }
 
@@ -2205,7 +2009,7 @@ static __device__ inline void craftax_encode_mobs2_binary(
         int world_col = MOB_POS(mc, level, i, 1, mobs);
         if (world_row < 0 || world_row >= CRAFTAX_WG_MAP_SIZE
             || world_col < 0 || world_col >= CRAFTAX_WG_MAP_SIZE
-            || state->light_map[level][world_row][world_col] <= 12) {
+            || state->light_map[level][world_row][world_col] <= 0.05f) {
             continue;
         }
 
@@ -2238,7 +2042,7 @@ static __device__ inline void craftax_encode_map_base_observation(
             const float* cell = empty_cell;
 
             if (row_in_bounds && world_col >= 0 && world_col < CRAFTAX_WG_MAP_SIZE
-                && state->light_map[level][world_row][world_col] > 12) {
+                && state->light_map[level][world_row][world_col] > 0.05f) {
                 uint8_t block = state->map[level][world_row][world_col];
                 uint8_t item = state->item_map[level][world_row][world_col];
                 cell = CRAFTAX_WG_VISIBLE_CELL_TEMPLATE_LUT[block][item + 1];
@@ -2266,7 +2070,7 @@ static __device__ inline void craftax_encode_packed_map_base_observation(
             int world_col = left + col;
             int obs_base = (row * CRAFTAX_WG_OBS_COLS + col) * channels;
             if (row_in_bounds && world_col >= 0 && world_col < CRAFTAX_WG_MAP_SIZE
-                && state->light_map[level][world_row][world_col] > 12) {
+                && state->light_map[level][world_row][world_col] > 0.05f) {
                 obs[obs_base + 0] = (float)state->map[level][world_row][world_col];
                 obs[obs_base + 1] = (float)state->item_map[level][world_row][world_col] + 1.0f;
                 obs[obs_base + 2] = 1.0f;
@@ -2316,7 +2120,7 @@ static __device__ inline void craftax_encode_mobs3_packed(
         int world_col = MOB_POS(mc, level, i, 1, mobs);
         if (world_row < 0 || world_row >= CRAFTAX_WG_MAP_SIZE
             || world_col < 0 || world_col >= CRAFTAX_WG_MAP_SIZE
-            || state->light_map[level][world_row][world_col] <= 12) {
+            || state->light_map[level][world_row][world_col] <= 0.05f) {
             continue;
         }
 
@@ -2356,7 +2160,7 @@ static __device__ inline void craftax_encode_mobs2_packed(
         int world_col = MOB_POS(mc, level, i, 1, mobs);
         if (world_row < 0 || world_row >= CRAFTAX_WG_MAP_SIZE
             || world_col < 0 || world_col >= CRAFTAX_WG_MAP_SIZE
-            || state->light_map[level][world_row][world_col] <= 12) {
+            || state->light_map[level][world_row][world_col] <= 0.05f) {
             continue;
         }
 
@@ -2518,7 +2322,7 @@ static __device__ inline void craftax_encode_compact_map_base_observation(
             int world_col = left + col;
             int obs_base = (row * CRAFTAX_WG_OBS_COLS + col) * channels;
             if (row_in_bounds && world_col >= 0 && world_col < CRAFTAX_WG_MAP_SIZE
-                && state->light_map[level][world_row][world_col] > 12) {
+                && state->light_map[level][world_row][world_col] > 0.05f) {
                 obs[obs_base + 0] = (uint8_t)state->map[level][world_row][world_col];
                 obs[obs_base + 1] = (uint8_t)(state->item_map[level][world_row][world_col] + 1);
                 obs[obs_base + 2] = 1;
@@ -2557,7 +2361,7 @@ static __device__ inline void craftax_encode_mobs3_compact(
         int world_col = MOB_POS(mc, level, i, 1, mobs);
         if (world_row < 0 || world_row >= CRAFTAX_WG_MAP_SIZE
             || world_col < 0 || world_col >= CRAFTAX_WG_MAP_SIZE
-            || state->light_map[level][world_row][world_col] <= 12) {
+            || state->light_map[level][world_row][world_col] <= 0.05f) {
             continue;
         }
 
@@ -2597,7 +2401,7 @@ static __device__ inline void craftax_encode_mobs2_compact(
         int world_col = MOB_POS(mc, level, i, 1, mobs);
         if (world_row < 0 || world_row >= CRAFTAX_WG_MAP_SIZE
             || world_col < 0 || world_col >= CRAFTAX_WG_MAP_SIZE
-            || state->light_map[level][world_row][world_col] <= 12) {
+            || state->light_map[level][world_row][world_col] <= 0.05f) {
             continue;
         }
 
@@ -3023,7 +2827,7 @@ typedef struct CraftaxState {
     // === Cold data (large maps, scattered access) ===
     uint8_t map[CRAFTAX_NUM_LEVELS][CRAFTAX_MAP_SIZE][CRAFTAX_MAP_SIZE];
     uint8_t item_map[CRAFTAX_NUM_LEVELS][CRAFTAX_MAP_SIZE][CRAFTAX_MAP_SIZE];
-    uint8_t light_map[CRAFTAX_NUM_LEVELS][CRAFTAX_MAP_SIZE][CRAFTAX_MAP_SIZE];
+    float light_map[CRAFTAX_NUM_LEVELS][CRAFTAX_MAP_SIZE][CRAFTAX_MAP_SIZE];
 
     int32_t down_ladders[CRAFTAX_NUM_LEVELS][2];
     int32_t up_ladders[CRAFTAX_NUM_LEVELS][2];
@@ -3123,6 +2927,24 @@ static __device__ inline void craftax_ensure_floor_generated(
         state->lazy_floor_keys[level][1],
     }};
     craftax_generate_floor_from_key(key, level, (CraftaxWorldState*)(void*)state);
+
+    // Deferred smooth-floor generation has been observed to preserve the
+    // canonical map and ladder coordinates while losing LADDER_DOWN from the
+    // item map.  This makes an otherwise valid lazy world permanently stop on
+    // floor 2.  Reassert the canonical transition items from the generated
+    // coordinates.  The order matches world generation: an up/down coordinate
+    // collision remains structurally unsolvable because LADDER_UP overwrites
+    // LADDER_DOWN; this does not repair or alter such seeds.
+    if (level < CRAFTAX_NUM_LEVELS - 1) {
+        int32_t r = state->down_ladders[level][0];
+        int32_t c = state->down_ladders[level][1];
+        state->item_map[level][r][c] = CRAFTAX_ITEM_LADDER_DOWN;
+    }
+    if (level > 0 && level < CRAFTAX_NUM_LEVELS - 1) {
+        int32_t r = state->up_ladders[level][0];
+        int32_t c = state->up_ladders[level][1];
+        state->item_map[level][r][c] = CRAFTAX_ITEM_LADDER_UP;
+    }
     CF(lazy_floors_pending, state) &= ~bit;
     craftax_refresh_spawn_bits_level(state, level);
 }
@@ -3204,6 +3026,7 @@ typedef struct Log {
     float perf;
     float score;
     float episode_return;
+    float episode_return_sq;
     float episode_length;
     float achievements[CRAFTAX_NUM_ACHIEVEMENTS];
     float n;
@@ -3544,10 +3367,9 @@ static __device__ inline void craftax_fractal_noise_warp(
     int grad_h = res_rows + 1;
     for (int g = (int)lane; g < grad_h * grad_w; g += NT) {
         // craftax_noise_gradient_angle with width == grad_w: index == g.
-        float angle = CRAFTAX_NOISE_PI2
-            * craftax_threefry_uniform_f32_at(angle_key, (uint64_t)g);
-        grad_x[g] = cosf(angle);
-        grad_y[g] = sinf(angle);
+
+        float2 value=official_gradient_unit(craftax_threefry_uniform_f32_at(angle_key,(uint64_t)g));
+        grad_x[g]=value.x;grad_y[g]=value.y;
     }
     cf_wg_sync<NT>();
 
@@ -3570,24 +3392,10 @@ static __device__ inline void craftax_fractal_noise_warp(
         float g01x = grad_x[i00 + 1]; float g01y = grad_y[i00 + 1];
         float g11x = grad_x[i10 + 1]; float g11y = grad_y[i10 + 1];
 
-        float n00 = local_row * g00x;
-        n00 += local_col * g00y;
-        float n10 = (local_row - 1.0f) * g10x;
-        n10 += local_col * g10y;
-        float n01 = local_row * g01x;
-        n01 += (local_col - 1.0f) * g01y;
-        float n11 = (local_row - 1.0f) * g11x;
-        n11 += (local_col - 1.0f) * g11y;
-
-        float n0 = n00 * (1.0f - interp_row) + interp_row * n10;
-        float n1 = n01 * (1.0f - interp_row) + interp_row * n11;
-        float perlin =
-            CRAFTAX_NOISE_SQRT2 * ((1.0f - interp_col) * n0 + interp_col * n1);
-        // fractal accumulate, octave 0: out = 0 + 1.0f * perlin (kept as the
-        // same ops so -0.0f flushes to +0.0f exactly like the scalar code).
-        float acc = 0.0f;
-        acc += 1.0f * perlin;
-        out[i] = acc;
+        float inner=official_noise_inner(local_row,local_col,
+            g00x,g00y,g10x,g10y,g01x,g01y,g11x,g11y);
+        float acc=CRAFTAX_NOISE_SQRT2*inner;
+        out[i]=inner;
         if (acc < local_min) local_min = acc;
         if (acc > local_max) local_max = acc;
     }
@@ -3595,7 +3403,7 @@ static __device__ inline void craftax_fractal_noise_warp(
     float scale = local_max - local_min;
     cf_wg_sync<NT>();
     for (int i = (int)lane; i < rows * cols; i += NT) {
-        out[i] = (out[i] - local_min) / scale;
+        out[i] = fmaf(CRAFTAX_NOISE_SQRT2,out[i],-local_min) / scale;
     }
     cf_wg_sync<NT>();
 }
@@ -3611,8 +3419,21 @@ static __device__ inline int craftax_warp_choice_map_eq(
     CraftaxThreefryKey key,
     const uint8_t* map_flat,
     uint8_t target,
-    unsigned lane
+    unsigned lane, bool normalized = false
 ) {
+    if (normalized) {
+        int result = INT_MAX;
+        if (lane < 32) {
+            unsigned masks[16];
+            if(lane<9)for(int b=0;b<16;++b) {
+                unsigned mask=0;
+                for(int j=0;j<16;++j)mask|=(unsigned)(map_flat[lane*256+16*b+j]==target)<<j;
+                masks[b]=mask;
+            }
+            result=official_cdf_group_warp(masks,key,lane);
+        }
+        return cf_wg_min_i<NT>(result,lane);
+    }
     const int chunk = CRAFTAX_WG_MAP_CELLS / NT;
     int base = (int)lane * chunk;
     int count = 0;
@@ -3652,7 +3473,7 @@ static __device__ inline void craftax_smoothworld_config_warp(
     int config_idx,
     uint8_t map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     uint8_t item_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
-    uint8_t light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
+    float light_map[CRAFTAX_WG_MAP_SIZE][CRAFTAX_WG_MAP_SIZE],
     int32_t ladder_down[2],
     int32_t ladder_up[2],
     CraftaxWarpScratch* s,
@@ -3691,12 +3512,12 @@ static __device__ inline void craftax_smoothworld_config_warp(
         int dc = col > player_col ? col - player_col : player_col - col;
         float distance = sqrtf((float)(dr * dr + dc * dc));
         float proximity_water = craftax_wg_clampf(
-            distance / config->player_proximity_map_water_strength,
+            distance * (1.0f / config->player_proximity_map_water_strength),
             0.0f,
             config->player_proximity_map_water_max
         );
         float proximity_mountain = craftax_wg_clampf(
-            distance / config->player_proximity_map_mountain_strength,
+            distance * (1.0f / config->player_proximity_map_mountain_strength),
             0.0f,
             config->player_proximity_map_mountain_max
         );
@@ -3741,7 +3562,7 @@ static __device__ inline void craftax_smoothworld_config_warp(
 
         map[row][col] = (uint8_t)block;
         item_map[row][col] = CRAFTAX_WG_ITEM_NONE;
-        light_map[row][col] = (uint8_t)(config->default_light * 255.0f);
+        light_map[row][col] = config->default_light;
     }
     cf_wg_sync<NT>();
 
@@ -3780,7 +3601,7 @@ static __device__ inline void craftax_smoothworld_config_warp(
     // change but kept for parity with the scalar code)
     craftax_threefry_split(rng, &rng, &subkey);
     int diamond_index = craftax_warp_choice_map_eq<NT>(
-        subkey, &map[0][0], (uint8_t)CRAFTAX_WG_BLOCK_STONE, lane);
+        subkey, &map[0][0], (uint8_t)CRAFTAX_WG_BLOCK_STONE, lane, true);
     if (lane == 0) {
         map[diamond_index / size][diamond_index % size] =
             (uint8_t)CRAFTAX_WG_BLOCK_STONE;
@@ -3823,8 +3644,7 @@ static __device__ inline void craftax_smoothworld_config_warp(
         for (int p = (int)lane; p < 81; p += NT) {
             int row = p / 9;
             int col = p % 9;
-            light_map[start_row + row][start_col + col] = (uint8_t)(
-                craftax_torch_light_value(row, col, config->default_light) * 255.0f);
+            light_map[start_row + row][start_col + col] = craftax_torch_light_value(row, col, config->default_light);
         }
     }
     cf_wg_sync<NT>();
@@ -3850,8 +3670,8 @@ static __device__ inline void craftax_smoothworld_config_warp(
                 }
             }
             float new_light = craftax_wg_clampf(
-                light_map[row][col] * (1.0f / 255.0f) + add, 0.0f, 1.0f);
-            light_map[row][col] = (uint8_t)(new_light * 255.0f);
+                light_map[row][col] + add, 0.0f, 1.0f);
+            light_map[row][col] = new_light;
         }
     }
     cf_wg_sync<NT>();
@@ -4018,8 +3838,21 @@ static __device__ inline float craftax_calculate_light_level_native(int32_t time
 }
 
 static __device__ inline bool craftax_is_game_over_native(const CraftaxState* state) {
+    // [parity fix] game_logic.py::is_game_over is
+    //     done_steps | is_dead | defeated_boss
+    // with defeated_boss = has_beaten_boss(state) = boss_progress >= num_levels-1.
+    // The third term used to be missing here, which made defeating the
+    // necromancer NON-terminal in this engine (the episode kept running on
+    // floor 8 with the boss dead). Predicate inlined because
+    // craftax_step_has_beaten_boss() is declared further down the file.
+    // -DCRAFTAX_LEGACY_NONTERMINAL_BOSS restores the old (wrong) predicate;
+    // kept only so the impact of the fix can be A/B measured.
     return CF(timestep, state) >= CRAFTAX_DEFAULT_MAX_TIMESTEPS
-        || CF(player_health, state) <= 0.0f;
+        || CF(player_health, state) <= 0.0f
+#ifndef CRAFTAX_LEGACY_NONTERMINAL_BOSS
+        || CF(boss_progress, state) >= CRAFTAX_NUM_LEVELS - 1
+#endif
+        ;
 }
 
 static __device__ inline void craftax_copy_achievements_to_env(
@@ -4043,6 +3876,8 @@ static __device__ void add_log(Craftax* env) {
     log->perf += (float)unlocked / (float)CRAFTAX_NUM_ACHIEVEMENTS;
     log->score += env->episode_return_accum;
     log->episode_return += env->episode_return_accum;
+    log->episode_return_sq +=
+        env->episode_return_accum * env->episode_return_accum;
     log->episode_length += (float)env->episode_length_accum;
     log->n += 1.0f;
 }
@@ -4124,7 +3959,7 @@ static __device__ float craftax_gameplay_step_native(
         }
         reward += (float)delta * w;
     }
-    reward += (CF(player_health, state) - init_health) * 0.1f;
+    reward = fmaf(CF(player_health, state) - init_health, 0.1f, reward);
 
     subkey = craftax_step_native_next_key(&rng);
     CF(timestep, state) += 1;
@@ -4853,12 +4688,8 @@ static __device__ inline void craftax_read_book_native(
     float p0 = CF2(learned_spells, 0, state) ? 0.0f : 1.0f;
     float p1 = CF2(learned_spells, 1, state) ? 0.0f : 1.0f;
     float p_sum = p0 + p1;
-    int32_t spell_to_learn_index = 0;
-    if (p_sum != 0.0f) {
-        p0 /= p_sum;
-        float r = 1.0f - craftax_threefry_uniform_f32(choice_key);
-        spell_to_learn_index = r <= p0 ? 0 : 1;
-    }
+    float weights[2] = {p0/p_sum,p1/p_sum};
+    int32_t spell_to_learn_index = official_choice_small(choice_key,weights,2);
 
     int32_t learn_spell_achievement = spell_to_learn_index
         ? CRAFTAX_ACH_LEARN_ICEBALL
@@ -5130,18 +4961,7 @@ static __device__ inline bool craftax_crafting_can_place_item(int32_t block) {
 }
 
 static __device__ inline float craftax_crafting_torch_light(int32_t row, int32_t col) {
-    static const float torch_light_map[9][9] = {
-        {0.0f, 0.0f, 0.10557288f, 0.17537886f, 0.19999999f, 0.17537886f, 0.10557288f, 0.0f, 0.0f},
-        {0.0f, 0.15147191f, 0.27888972f, 0.36754447f, 0.39999998f, 0.36754447f, 0.27888972f, 0.15147191f, 0.0f},
-        {0.10557288f, 0.27888972f, 0.43431455f, 0.55278647f, 0.6f, 0.55278647f, 0.43431455f, 0.27888972f, 0.10557288f},
-        {0.17537886f, 0.36754447f, 0.55278647f, 0.71715724f, 0.8f, 0.71715724f, 0.55278647f, 0.36754447f, 0.17537886f},
-        {0.19999999f, 0.39999998f, 0.6f, 0.8f, 1.0f, 0.8f, 0.6f, 0.39999998f, 0.19999999f},
-        {0.17537886f, 0.36754447f, 0.55278647f, 0.71715724f, 0.8f, 0.71715724f, 0.55278647f, 0.36754447f, 0.17537886f},
-        {0.10557288f, 0.27888972f, 0.43431455f, 0.55278647f, 0.6f, 0.55278647f, 0.43431455f, 0.27888972f, 0.10557288f},
-        {0.0f, 0.15147191f, 0.27888972f, 0.36754447f, 0.39999998f, 0.36754447f, 0.27888972f, 0.15147191f, 0.0f},
-        {0.0f, 0.0f, 0.10557288f, 0.17537886f, 0.19999999f, 0.17537886f, 0.10557288f, 0.0f, 0.0f},
-    };
-    return torch_light_map[row][col];
+    return __uint_as_float(official_torch_bits[row*9+col]);
 }
 
 static __device__ inline void craftax_crafting_add_torch_light(
@@ -5160,10 +4980,10 @@ static __device__ inline void craftax_crafting_add_torch_light(
             if (map_col < 0 || map_col >= CRAFTAX_MAP_SIZE) {
                 continue;
             }
-            float light = state->light_map[level][map_row][map_col] * (1.0f / 255.0f)
+            float light = state->light_map[level][map_row][map_col]
                 + craftax_crafting_torch_light(dr + 4, dc + 4);
             state->light_map[level][map_row][map_col] =
-                (uint8_t)(craftax_step_minf32(craftax_step_maxf32(light, 0.0f), 1.0f) * 255.0f);
+                craftax_step_minf32(craftax_step_maxf32(light, 0.0f), 1.0f);
         }
     }
 }
@@ -5329,20 +5149,7 @@ static __device__ inline int32_t craftax_medium_choice_weighted(
     const float* weights,
     int32_t count
 ) {
-    float total = 0.0f;
-    for (int32_t i = 0; i < count; i++) {
-        total += weights[i];
-    }
-
-    float draw = total * (1.0f - craftax_threefry_uniform_f32(key));
-    float cumulative = 0.0f;
-    for (int32_t i = 0; i < count; i++) {
-        cumulative += weights[i];
-        if (cumulative >= draw) {
-            return i;
-        }
-    }
-    return count - 1;
+    return official_choice_small(key,weights,count);
 }
 
 static __device__ inline int32_t craftax_medium_projectile_count(const CraftaxState* state) {
@@ -5693,13 +5500,6 @@ static __device__ inline void craftax_add_items_from_chest_native(
     CraftaxThreefryKey rng
 ) {
     CraftaxThreefryKey draw_key;
-
-    draw_key = craftax_medium_next_random_key(&rng);
-    bool is_looting_wood = craftax_threefry_uniform_f32(draw_key) < 0.6f;
-    draw_key = craftax_medium_next_random_key(&rng);
-    int32_t wood_loot_amount =
-        craftax_medium_randint(draw_key, 1, 6) * (int32_t)is_looting_wood;
-    (void)wood_loot_amount;
 
     draw_key = craftax_medium_next_random_key(&rng);
     bool is_looting_torch = craftax_threefry_uniform_f32(draw_key) < 0.6f;
@@ -6774,7 +6574,7 @@ static __device__ inline int32_t craftax_update_mobs_player_axis_choice(
         : distance_col;
     int32_t total_distance = distance_row + distance_col;
     if (total_distance == 0) {
-        return 1;
+        return 0;
     }
 
     float weights[2] = {
@@ -6836,7 +6636,7 @@ static __device__ inline float craftax_update_mobs_damage_done_to_player(
         : 1.0f;
     float damage = 0.0f;
     for (int32_t i = 0; i < 3; i++) {
-        damage += (1.0f - defense_vector[i]) * damage_vector[i] * boss_coeff;
+        damage = fmaf(1.0f - defense_vector[i], damage_vector[i] * boss_coeff, damage);
     }
     return damage;
 }
@@ -7022,12 +6822,24 @@ static __device__ inline void craftax_update_mobs_move_melee(
 ) {
     int32_t level = CF(player_level, state);
     bool old_mask = MOB_MASK(0, level, index, state);
-    // Dead slot early-out: no observable effect on obs/reward/terminal.
-    // Skip body and RNG draws for speed. Breaks per-seed replay against
-    // JAX; define CRAFTAX_JAX_PARITY at build time to restore the
-    // branchless slow path (same pattern in every move_* below).
+    // Dead slot early-out: skip the body and its RNG draws for speed. The
+    // reference (game_logic.py::_move_melee_mob) runs the body for dead slots
+    // too, but everything it writes for a dead slot is dead state EXCEPT the
+    // attack cooldown: `new_cooldown = is_attacking ? 5 : cooldown - 1` is
+    // stored unconditionally, and NO spawn path resets attack_cooldown, so a
+    // dead slot's cooldown is inherited by the next mob that reuses the slot.
+    // [parity fix] therefore keep decrementing it here; skipping it made
+    // freshly spawned melee mobs wait up to 5 turns before their first attack.
 #ifndef CRAFTAX_JAX_PARITY
-    if (!old_mask) return;
+    if (!old_mask) {
+        // -DCRAFTAX_LEGACY_DEAD_SLOT_COOLDOWN restores the pre-parity-fix
+        // behaviour (cooldown frozen while the slot is empty); kept only so
+        // the impact of the fix can be A/B measured, never for production.
+#ifndef CRAFTAX_LEGACY_DEAD_SLOT_COOLDOWN
+        MOB_CD(0, level, index, state) = MOB_CD(0, level, index, state) - 1;
+#endif
+        return;
+    }
 #endif
     int32_t old_row = MOB_POS(0, level, index, 0, state);
     int32_t old_col = MOB_POS(0, level, index, 1, state);
@@ -7155,6 +6967,10 @@ static __device__ inline void craftax_update_mobs_move_passive(
 ) {
     int32_t level = CF(player_level, state);
     bool old_mask = MOB_MASK(1, level, index, state);
+    // Dead-slot early-out. Verified safe by parity/: for a dead passive slot
+    // the reference writes only `position` (no cooldown -- see
+    // game_logic.py::_move_passive_mob's state.replace) and every spawn path
+    // overwrites position on reuse, so the drift is unobservable.
 #ifndef CRAFTAX_JAX_PARITY
     if (!old_mask) return;
 #endif
@@ -7220,8 +7036,15 @@ static __device__ inline void craftax_update_mobs_move_ranged(
 ) {
     int32_t level = CF(player_level, state);
     bool old_mask = MOB_MASK(2, level, index, state);
+    // [parity fix] see craftax_update_mobs_move_melee: the reference stores
+    // `cooldown - 1` for dead ranged slots too and no spawn path resets it.
 #ifndef CRAFTAX_JAX_PARITY
-    if (!old_mask) return;
+    if (!old_mask) {
+#ifndef CRAFTAX_LEGACY_DEAD_SLOT_COOLDOWN
+        MOB_CD(2, level, index, state) = MOB_CD(2, level, index, state) - 1;
+#endif
+        return;
+    }
 #endif
     int32_t old_row = MOB_POS(2, level, index, 0, state);
     int32_t old_col = MOB_POS(2, level, index, 1, state);
@@ -7358,6 +7181,14 @@ static __device__ inline void craftax_update_mobs_move_mob_projectile(
 ) {
     int32_t level = CF(player_level, state);
     bool old_mask = MOB_MASK(3, level, index, state);
+    if(!old_mask) {
+        MOB_POS(3,level,index,0,state)+=CF2(mob_projectile_directions,level*6+index*2,state);
+        MOB_POS(3,level,index,1,state)+=CF2(mob_projectile_directions,level*6+index*2+1,state);
+        return;
+    }
+    // Dead-slot early-out. Verified safe by parity/: the reference's dead-slot
+    // body writes only `position`; the map conversion, the player damage and
+    // the mask update are all gated on the old mask.
 #ifndef CRAFTAX_JAX_PARITY
     if (!old_mask) return;
 #endif
@@ -7435,6 +7266,14 @@ static __device__ inline void craftax_update_mobs_move_player_projectile(
 ) {
     int32_t level = CF(player_level, state);
     bool old_mask = MOB_MASK(4, level, index, state);
+    if(!old_mask) {
+        MOB_POS(4,level,index,0,state)+=CF2(player_projectile_directions,level*6+index*2,state);
+        MOB_POS(4,level,index,1,state)+=CF2(player_projectile_directions,level*6+index*2+1,state);
+        return;
+    }
+    // Dead-slot early-out. Verified safe by parity/: the reference's dead-slot
+    // body scales its damage vector by the mask, so its two attack_mob calls
+    // are no-ops, and it writes only `position`.
 #ifndef CRAFTAX_JAX_PARITY
     if (!old_mask) return;
 #endif
@@ -7920,61 +7759,24 @@ static __device__ inline bool craftax_spawn_scan_spans(
     int32_t* out_row,
     int32_t* out_col
 ) {
-    // [cuda port] Two-pass count+select instead of materialising the
-    // candidate list (which cost hundreds of local-memory writes per scan).
-    // Pass 1 counts candidates with popcounts; the k-th pick reproduces
-    // craftax_spawn_pick_kth bitwise (cum goes 1.0f, 2.0f, ... exactly, so
-    // the first k with (float)(k+1) >= draw is ceilf(draw) - 1); pass 2
-    // walks the same span order to the k-th set bit.
-    int32_t pr = CF2(player_position, 0, state);
-    int32_t pc = CF2(player_position, 1, state);
-    int32_t n = 0;
-    for (int32_t i = 0; i < span_count; i++) {
-        int32_t row = pr + spans[i].dr;
-        if ((uint32_t)row >= CRAFTAX_MAP_SIZE) continue;
-        int32_t col0 = pc + spans[i].dc0;
-        int32_t col1 = pc + spans[i].dc1;
-        if (col0 < 0) col0 = 0;
-        if (col1 >= CRAFTAX_MAP_SIZE) col1 = CRAFTAX_MAP_SIZE - 1;
-        if (col0 > col1) continue;
-        uint64_t candidates =
-            craftax_spawn_row_bits_for_mask(state, level, row, terrain_mask)
-            & ~CF_BITS(mob_bits, level, row, state)
-            & craftax_spawn_col_mask(col0, col1);
-        n += __popcll(candidates);
-    }
-    if (n == 0) return false;
 
-    float draw = (float)n * (1.0f - craftax_threefry_uniform_f32(pos_key));
-    int32_t k = (int32_t)ceilf(draw) - 1;
-    if (k < 0) k = 0;
-    if (k > n - 1) k = n - 1;
-
-    int32_t seen = 0;
-    for (int32_t i = 0; i < span_count; i++) {
-        int32_t row = pr + spans[i].dr;
-        if ((uint32_t)row >= CRAFTAX_MAP_SIZE) continue;
-        int32_t col0 = pc + spans[i].dc0;
-        int32_t col1 = pc + spans[i].dc1;
-        if (col0 < 0) col0 = 0;
-        if (col1 >= CRAFTAX_MAP_SIZE) col1 = CRAFTAX_MAP_SIZE - 1;
-        if (col0 > col1) continue;
-        uint64_t candidates =
-            craftax_spawn_row_bits_for_mask(state, level, row, terrain_mask)
-            & ~CF_BITS(mob_bits, level, row, state)
-            & craftax_spawn_col_mask(col0, col1);
-        int32_t c = __popcll(candidates);
-        if (seen + c <= k) {
-            seen += c;
-            continue;
-        }
-        int32_t need = k - seen;
-        while (need-- > 0) candidates &= candidates - 1;
-        *out_row = row;
-        *out_col = __builtin_ctzll(candidates);
-        return true;
+    int32_t pr=CF2(player_position,0,state),pc=CF2(player_position,1,state);
+    OfficialMaskCdf c;
+    for(int b=0;b<144;++b)c.mask[b]=0;
+    int n=0;
+    for(int i=0;i<span_count;++i) {
+        int row=pr+spans[i].dr;if((unsigned)row>=48u)continue;
+        int lo=pc+spans[i].dc0,hi=pc+spans[i].dc1;
+        if(lo<0)lo=0;if(hi>47)hi=47;if(lo>hi)continue;
+        uint64_t bits=craftax_spawn_row_bits_for_mask(state,level,row,terrain_mask)
+            & ~CF_BITS(mob_bits,level,row,state) & craftax_spawn_col_mask(lo,hi);
+        for(int j=0;j<3;++j)c.mask[3*row+j]|=(uint16_t)(bits>>(16*j));
     }
-    return false;
+    for(int b=0;b<144;++b)n+=__popc(c.mask[b]);
+    if(!n)return false;
+    c.prepare(true);int index=c.choose(pos_key);
+    *out_row=index/48;*out_col=index%48;return true;
+
 }
 
 static __device__ inline bool craftax_spawn_coord_matches(
@@ -8374,80 +8176,29 @@ static __device__ inline bool craftax_spawn_scan_spans_warp(
     uint64_t terrain_mask, CraftaxThreefryKey pos_key,
     int32_t* out_row, int32_t* out_col, unsigned lane
 ) {
-    const unsigned FULL = 0xffffffffu;
-    int32_t pr = CF2(player_position, 0, state);
-    int32_t pc = CF2(player_position, 1, state);
 
-    int32_t n_lane = 0;
-    for (int32_t i = (int32_t)lane; i < span_count; i += 32) {
-        int32_t row = pr + spans[i].dr;
-        if ((uint32_t)row >= CRAFTAX_MAP_SIZE) continue;
-        int32_t col0 = pc + spans[i].dc0;
-        int32_t col1 = pc + spans[i].dc1;
-        if (col0 < 0) col0 = 0;
-        if (col1 >= CRAFTAX_MAP_SIZE) col1 = CRAFTAX_MAP_SIZE - 1;
-        if (col0 > col1) continue;
-        uint64_t candidates =
-            craftax_spawn_row_bits_for_mask(state, level, row, terrain_mask)
-            & ~CF_BITS(mob_bits, level, row, state)
-            & craftax_spawn_col_mask(col0, col1);
-        n_lane += __popcll(candidates);
+    constexpr unsigned FULL=0xffffffffu;
+    __shared__ unsigned masks[8][144];
+    unsigned* mask=masks[threadIdx.x/32];
+    for(int b=lane;b<144;b+=32)mask[b]=0;
+    __syncwarp(FULL);
+    int pr=CF2(player_position,0,state),pc=CF2(player_position,1,state);
+    for(int i=lane;i<span_count;i+=32) {
+        int row=pr+spans[i].dr;if((unsigned)row>=48u)continue;
+        int lo=max(0,pc+spans[i].dc0),hi=min(47,pc+spans[i].dc1);
+        if(lo>hi)continue;
+        uint64_t bits=craftax_spawn_row_bits_for_mask(state,level,row,terrain_mask)
+            & ~CF_BITS(mob_bits,level,row,state)&craftax_spawn_col_mask(lo,hi);
+        for(int j=0;j<3;++j)atomicOr(&mask[3*row+j],(unsigned)((bits>>(16*j))&65535u));
     }
-    int32_t n = n_lane;
-    for (int off = 16; off > 0; off >>= 1)
-        n += __shfl_xor_sync(FULL, n, off);
-    if (n == 0) return false;
+    __syncwarp(FULL);
+    unsigned group[16];int count=0;
+    if(lane<9)for(int j=0;j<16;++j) {group[j]=mask[16*lane+j];count+=__popc(group[j]);}
+    for(int off=16;off;off>>=1)count+=__shfl_xor_sync(FULL,count,off);
+    if(!count)return false;
+    int index=official_cdf_group_warp(group,pos_key,lane);
+    *out_row=index/48;*out_col=index%48;return true;
 
-    float draw = (float)n * (1.0f - craftax_threefry_uniform_f32(pos_key));
-    int32_t k = (int32_t)ceilf(draw) - 1;
-    if (k < 0) k = 0;
-    if (k > n - 1) k = n - 1;
-
-    int32_t seen = 0;
-    for (int32_t base = 0; base < span_count; base += 32) {
-        int32_t i = base + (int32_t)lane;
-        uint64_t candidates = 0;
-        int32_t row = 0;
-        if (i < span_count) {
-            row = pr + spans[i].dr;
-            int32_t col0 = pc + spans[i].dc0;
-            int32_t col1 = pc + spans[i].dc1;
-            if (col0 < 0) col0 = 0;
-            if (col1 >= CRAFTAX_MAP_SIZE) col1 = CRAFTAX_MAP_SIZE - 1;
-            if ((uint32_t)row < CRAFTAX_MAP_SIZE && col0 <= col1) {
-                candidates =
-                    craftax_spawn_row_bits_for_mask(state, level, row,
-                                                    terrain_mask)
-                    & ~CF_BITS(mob_bits, level, row, state)
-                    & craftax_spawn_col_mask(col0, col1);
-            }
-        }
-        int32_t c = __popcll(candidates);
-        int32_t incl = c;
-        for (int off = 1; off < 32; off <<= 1) {
-            int32_t v = __shfl_up_sync(FULL, incl, off);
-            if ((int)lane >= off) incl += v;
-        }
-        int32_t chunk_total = __shfl_sync(FULL, incl, 31);
-        if (seen + chunk_total > k) {
-            int32_t excl = incl - c;
-            bool mine = (seen + excl <= k) && (k < seen + incl);
-            unsigned m = __ballot_sync(FULL, mine);
-            int src = __ffs((int)m) - 1;
-            int32_t r_row = 0, r_col = 0;
-            if (mine) {
-                int32_t need = k - seen - excl;
-                while (need-- > 0) candidates &= candidates - 1;
-                r_row = row;
-                r_col = (int32_t)__builtin_ctzll(candidates);
-            }
-            *out_row = __shfl_sync(FULL, r_row, src);
-            *out_col = __shfl_sync(FULL, r_col, src);
-            return true;
-        }
-        seen += chunk_total;
-    }
-    return false;
 }
 
 // Warp-cooperative spawn tail: the three class scans stay sequential (each
@@ -8816,7 +8567,7 @@ static __device__ inline void cf_encode_map_warp(
         bool in_bounds = world_row >= 0 && world_row < CRAFTAX_WG_MAP_SIZE
             && world_col >= 0 && world_col < CRAFTAX_WG_MAP_SIZE;
         bool visible =
-            in_bounds && state->light_map[level][world_row][world_col] > 12;
+            in_bounds && state->light_map[level][world_row][world_col] > 0.05f;
 
         CraftaxObs* cell_obs =
             obs + (size_t)cell * CRAFTAX_WG_PACKED_CHANNELS_PER_CELL;
@@ -8863,7 +8614,7 @@ static __device__ inline void cf_encode_map_warp(
             bool in_bounds = mob_row >= 0 && mob_row < CRAFTAX_WG_MAP_SIZE
                 && mob_col >= 0 && mob_col < CRAFTAX_WG_MAP_SIZE;
             if (!in_bounds
-                || state->light_map[mob_level][mob_row][mob_col] <= 12) {
+                || state->light_map[mob_level][mob_row][mob_col] <= 0.05f) {
                 continue;
             }
             int cell = local_row * CRAFTAX_WG_OBS_COLS + local_col;
@@ -9215,7 +8966,7 @@ static __device__ __forceinline__ void cf_record_env_warp(
                 bool in_bounds = mob_row >= 0 && mob_row < CRAFTAX_WG_MAP_SIZE
                     && mob_col >= 0 && mob_col < CRAFTAX_WG_MAP_SIZE;
                 if (!in_bounds
-                    || state->light_map[mob_level][mob_row][mob_col] <= 12) {
+                    || state->light_map[mob_level][mob_row][mob_col] <= 0.05f) {
                     continue;
                 }
                 int16_t cell =
@@ -9249,7 +9000,7 @@ static __device__ __forceinline__ void cf_record_env_warp(
         uint8_t b[CRAFTAX_WG_PACKED_CHANNELS_PER_CELL] = {0};
         if (world_row >= 0 && world_row < CRAFTAX_WG_MAP_SIZE
             && world_col >= 0 && world_col < CRAFTAX_WG_MAP_SIZE
-            && state->light_map[level][world_row][world_col] > 12) {
+            && state->light_map[level][world_row][world_col] > 0.05f) {
             b[0] = (uint8_t)state->map[level][world_row][world_col];
             b[1] = (uint8_t)(state->item_map[level][world_row][world_col] + 1);
             b[2] = 1;
@@ -10705,31 +10456,95 @@ typedef struct {
     int lazy;
     int mega;
     float curr_p;
+    int curr_maxf;
+    float descend_bonus;
     CraftaxWarpScratch* d_warp_scratch;
     CraftaxObs* h_obs;
     float* h_rewards;
     float* h_terminals;
 } CuVec;
 
-static void cu_fill_light_table(void) {
-    // Same formula as craftax_calculate_light_level_native, computed with
-    // HOST libm cosf (glibc, as in the reference binary) and the gcc
-    // -ffast-math expansion powf(x, 3.0f) -> x*x*x.
-    static float table[CRAFTAX_DEFAULT_MAX_TIMESTEPS_TABLE];
-    for (int t = 0; t < CRAFTAX_DEFAULT_MAX_TIMESTEPS_TABLE; t++) {
-        // gcc -ffast-math turns t / 300.0f into t * (1.0f / 300.0f)
-        float progress =
-            fmodf((float)t * (1.0f / (float)CRAFTAX_DAY_LENGTH), 1.0f) + 0.3f;
-        float c = cosf(CRAFTAX_WG_PI * progress);
-        float a = fabsf(c);
-        // gcc contracts 1.0f - a*a*a into vfnmadd (verified bit-exact
-        // against the reference binary for all dumped timesteps)
-        table[t] = fmaf(-(a * a), a, 1.0f);
+// The full-game kernels use device symbols for the active vector's SoA
+// pointers. Most binaries own one CuVec, but checkpoint validation uses a
+// second, isolated vector and switches between them. Keep that switch in one
+// authoritative helper so validation can never accidentally advance the
+// training vector.
+static void cu_vec_bind(CuVec* v) {
+    CU_CHECK(cudaMemcpyToSymbol(g_craftax_wg_scratch, &v->d_wg_scratch,
+                                sizeof(v->d_wg_scratch)));
+    char* base = (char*)v->d_states;
+    CU_CHECK(cudaMemcpyToSymbol(g_cf_state_base, &base, sizeof(base)));
+    CU_CHECK(cudaMemcpyToSymbol(g_cf_n, &v->num_envs, sizeof(v->num_envs)));
+    int soa_index = 0;
+#define CF_SOA_BIND(f, t, k) { \
+        t* ptr = (t*)v->d_soa[soa_index++]; \
+        CU_CHECK(cudaMemcpyToSymbol(g_cf_##f, &ptr, sizeof(ptr))); \
     }
-    CU_CHECK(cudaMemcpyToSymbol(g_craftax_light_table, table, sizeof(table)));
+    CF_SOA_FIELDS(CF_SOA_BIND)
+#undef CF_SOA_BIND
+    CraftaxSpawnRec* spawn_queue = v->mega ? NULL : v->d_spawn_queue;
+    CU_CHECK(cudaMemcpyToSymbol(g_cf_spawn_queue, &spawn_queue,
+                                sizeof(spawn_queue)));
+    CU_CHECK(cudaMemcpyToSymbol(g_craftax_lazy_floors, &v->lazy,
+                                sizeof(v->lazy)));
+    CU_CHECK(cudaMemcpyToSymbol(g_craftax_descend_bonus, &v->descend_bonus,
+                                sizeof(v->descend_bonus)));
+    CU_CHECK(cudaMemcpyToSymbol(g_craftax_curr_p, &v->curr_p,
+                                sizeof(v->curr_p)));
+    CU_CHECK(cudaMemcpyToSymbol(g_craftax_curr_maxf, &v->curr_maxf,
+                                sizeof(v->curr_maxf)));
+}
+
+// Restore a vector to the exact fresh-seed state without reallocating it.
+// This is used after graph workspace warm-up and for paired validation.
+static void cu_vec_reseed(CuVec* v, uint64_t seed) {
+    cu_vec_bind(v);
+    size_t n = (size_t)v->num_envs;
+    CU_CHECK(cudaMemset(v->d_envs, 0, n * sizeof(Craftax)));
+    CU_CHECK(cudaMemset(v->d_states, 0, n * sizeof(CraftaxState)));
+    CU_CHECK(cudaMemset(v->d_obs, 0,
+                        n * CRAFTAX_OBS_SIZE * sizeof(CraftaxObs)));
+    CU_CHECK(cudaMemset(v->d_actions, 0, n * sizeof(float)));
+    CU_CHECK(cudaMemset(v->d_rewards, 0, n * sizeof(float)));
+    CU_CHECK(cudaMemset(v->d_terminals, 0, n * sizeof(float)));
+    CU_CHECK(cudaMemset(v->d_action_rng, 0, n * sizeof(uint32_t)));
+    CU_CHECK(cudaMemset(v->d_resets, 0, n * sizeof(CraftaxResetRec)));
+    CU_CHECK(cudaMemset(v->d_reset_flags, 0, n));
+    CU_CHECK(cudaMemset(v->d_spawn_queue, 0,
+                        n * sizeof(CraftaxSpawnRec)));
+    CU_CHECK(cudaMemset(v->d_wg_scratch, 0,
+                        n * sizeof(CraftaxWorldgenScratch)));
+    int soa_index = 0;
+#define CF_SOA_CLEAR(f, t, k) { \
+        CU_CHECK(cudaMemset(v->d_soa[soa_index++], 0, \
+                            sizeof(t) * (size_t)(k) * n)); \
+    }
+    CF_SOA_FIELDS(CF_SOA_CLEAR)
+#undef CF_SOA_CLEAR
+    CU_CHECK(cudaMemset(v->d_reset_count, 0, sizeof(int)));
+    CU_CHECK(cudaMemset(v->d_spawn_count, 0, sizeof(int)));
+    k_global_init<<<1, 1>>>();
+    CU_CHECK(cudaDeviceSynchronize());
+
+    const int batch = 8192;
+    for (int lo = 0; lo < v->num_envs; lo += batch) {
+        int hi = lo + batch < v->num_envs ? lo + batch : v->num_envs;
+        int count = hi - lo;
+        k_env_init<<<(count + 63) / 64, 64>>>(
+            v->d_envs, v->d_states, v->d_obs, v->d_actions, v->d_rewards,
+            v->d_terminals, v->d_action_rng, lo, hi, seed);
+        CU_CHECK(cudaDeviceSynchronize());
+    }
+}
+
+static void cu_fill_light_table(void) {
+    official_upload_gradients();
+    static_assert(sizeof(official_daylight_bits)==sizeof(float)*CRAFTAX_DEFAULT_MAX_TIMESTEPS_TABLE,"daylight size");
+    CU_CHECK(cudaMemcpyToSymbol(g_craftax_light_table,official_daylight_bits,sizeof(official_daylight_bits)));
 }
 
 static void cu_vec_init(CuVec* v, int num_envs, uint64_t seed) {
+    memset(v, 0, sizeof(*v));
     v->num_envs = num_envs;
     // Worldgen scratch lives in a per-thread global arena (g_craftax_wg_scratch),
     // so the residual stack is small (~13KB gameplay/encode locals per ptxas -v).
@@ -10805,6 +10620,7 @@ static void cu_vec_init(CuVec* v, int num_envs, uint64_t seed) {
     if (descend_bonus != 1.0f) {
         printf("descend_bonus=%.2f (enter-floor rewards scaled)\n", descend_bonus);
     }
+    v->descend_bonus = descend_bonus;
     // Curriculum resets: CRAFTAX_CU_CURR_P=<frac> [CRAFTAX_CU_CURR_MAXF=<1..8>].
     // Default 0 = off (canonical behavior, hash anchors unchanged).
     const char* cp_env = getenv("CRAFTAX_CU_CURR_P");
@@ -10816,6 +10632,7 @@ static void cu_vec_init(CuVec* v, int num_envs, uint64_t seed) {
     CU_CHECK(cudaMemcpyToSymbol(g_craftax_curr_p, &curr_p, sizeof(float)));
     CU_CHECK(cudaMemcpyToSymbol(g_craftax_curr_maxf, &curr_maxf, sizeof(int)));
     v->curr_p = curr_p;
+    v->curr_maxf = curr_maxf;
     if (curr_p > 0.0f) {
         printf("curriculum p=%.2f maxf=%d (curriculum episodes excluded from stats)\n",
                curr_p, curr_maxf);
@@ -10841,18 +10658,7 @@ static void cu_vec_init(CuVec* v, int num_envs, uint64_t seed) {
         CU_CHECK(cudaMalloc(&v->d_warp_scratch,
                             n_warps * sizeof(CraftaxWarpScratch)));
     }
-    k_global_init<<<1, 1>>>();
-    CU_CHECK(cudaDeviceSynchronize());
-
-    int batch = 8192;  // bounded init launches (full 9-level worldgen each)
-    for (int lo = 0; lo < num_envs; lo += batch) {
-        int hi = lo + batch < num_envs ? lo + batch : num_envs;
-        int n = hi - lo;
-        k_env_init<<<(n + 63) / 64, 64>>>(
-            v->d_envs, v->d_states, v->d_obs, v->d_actions, v->d_rewards,
-            v->d_terminals, v->d_action_rng, lo, hi, seed);
-        CU_CHECK(cudaDeviceSynchronize());
-    }
+    cu_vec_reseed(v, seed);
 }
 
 static void cu_vec_free(CuVec* v) {
@@ -10919,14 +10725,14 @@ static void cu_mega_launch(CuVec* v, int num_steps) {
         v->d_warp_scratch);
 }
 
-static void cu_step_launch(CuVec* v) {
+static void cu_step_launch(CuVec* v, cudaStream_t st=0) {
     if (v->mega) {
         cu_mega_launch(v, 1);
         return;
     }
-    CU_CHECK(cudaMemsetAsync(v->d_reset_count, 0, sizeof(int)));
-    CU_CHECK(cudaMemsetAsync(v->d_spawn_count, 0, sizeof(int)));
-    k_step<<<(v->num_envs + 63) / 64, 64>>>(
+    CU_CHECK(cudaMemsetAsync(v->d_reset_count, 0, sizeof(int), st));
+    CU_CHECK(cudaMemsetAsync(v->d_spawn_count, 0, sizeof(int), st));
+    k_step<<<(v->num_envs + 63) / 64, 64, 0, st>>>(
         v->d_envs, v->d_action_rng, v->num_envs, v->d_resets);
     // Compacted spawn scans; must precede the reset kernels (done envs get
     // their spawn writes into the pre-reset world, as inline order did).
@@ -10934,20 +10740,20 @@ static void cu_step_launch(CuVec* v) {
     {
         int tail_blocks = (v->num_envs * 32 + 255) / 256;
         if (tail_blocks > 512) tail_blocks = 512;
-        k_spawn_tail<<<tail_blocks, 256>>>();
+        k_spawn_tail<<<tail_blocks, 256, 0, st>>>();
     }
     // Cap the reset grid: worldgen is ~one warp of work per finished env and
     // typical load is tens of resets, not num_envs. Stride covers the rare
     // all-die step. (See k_reset_list_warp.)
     if (v->lazy) {
-        cu_launch_reset_list_warp(v->d_envs, v->d_resets, v->num_envs, 0);
+        cu_launch_reset_list_warp(v->d_envs, v->d_resets, v->num_envs, st);
     } else {
-        k_reset_list<<<(v->num_envs + 63) / 64, 64>>>(v->d_envs, v->d_resets);
+        k_reset_list<<<(v->num_envs + 63) / 64, 64, 0, st>>>(v->d_envs, v->d_resets);
     }
     dim3 enc_block(32, CRAFTAX_ENC_WARPS_PER_BLOCK);
     int enc_grid = (v->num_envs + CRAFTAX_ENC_WARPS_PER_BLOCK - 1)
         / CRAFTAX_ENC_WARPS_PER_BLOCK;
-    k_encode<<<enc_grid, enc_block>>>(v->d_envs, v->num_envs);
+    k_encode<<<enc_grid, enc_block, 0, st>>>(v->d_envs, v->num_envs);
 }
 
 // ------------------------------------------------------------

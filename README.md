@@ -1,5 +1,11 @@
 # craftax.cu
 
+This branch updates **full-game CUDA** to the RNG and numerical semantics of
+Craftax 1.6.1 / JAX 0.6.2 CPU. See [JAX_PARITY.md](JAX_PARITY.md) for build
+instructions, the exact reference boundary and validation. The C and classic
+engines retain their existing RNG. Full-game CUDA performance numbers and
+C/CUDA hash comparisons below describe the earlier implementation.
+
 CUDA and C (AVX-512) implementations of [Craftax](https://github.com/MichaelTMatthews/Craftax) (Matthews et al. 2024) for high-throughput RL, as a grid of {classic, full} x {C, CUDA}:
 
 | | C (CPU) | CUDA |

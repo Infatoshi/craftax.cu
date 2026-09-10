@@ -3,3 +3,5 @@ craftax_full
 craftax_full_cuda
 craftax_full_cuda_compact
 *.o
+/jax/generated/
+/gradient_table.bin
